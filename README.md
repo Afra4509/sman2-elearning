@@ -1,6 +1,19 @@
 # SMADA Exam App — Security Upgrade v0.3 → v0.4
 
-Dokumentasi perubahan dan upgrade sistem keamanan aplikasi ujian **SMAN 2 Pasuruan** (SMADA XI).
+Dokumentasi perubahan dan upgrade sistem keamanan aplikasi ujian **SMAN 2 Pasuruan**.  
+Berlaku untuk **Kelas X** dan **Kelas XI** (BYOD, tanpa Device Owner provisioning).
+
+---
+
+## APK yang Dihasilkan
+
+| File | Kelas | URL Endpoint | Label | Status |
+|------|-------|-------------|-------|--------|
+| `SMAN_2_PAS-XI.0.4-unsigned.apk` | XI | `smadapas.biz.id/xi-adminnya./` | SMAN2-XI-0.3 | Build only |
+| `SMAN_2_PAS-X.0.3-unsigned.apk` | X | `smadapas.biz.id/x-adminnya./` | SMAN2-X-0.3 | Build only |
+| `SMAN_2_PAS-X.0.3-aligned-debugSigned.apk` | X | `smadapas.biz.id/x-adminnya./` | SMAN2-X-0.3 | **Signed — siap install** |
+
+Signed menggunakan `uber-apk-signer-1.3.0`, signature v1 + v2 + v3, berlaku hingga 2044.
 
 ---
 
@@ -9,7 +22,9 @@ Dokumentasi perubahan dan upgrade sistem keamanan aplikasi ujian **SMAN 2 Pasuru
 | Versi | Deskripsi |
 |-------|-----------|
 | v0.3 | WebView exam app dasar, lockTaskMode, PIN check, canExecuteSu |
-| v0.4 | **Semi-kiosk security architecture** — 6-layer anti-cheat system |
+| v0.4 | **Semi-kiosk security architecture** — 6-layer anti-cheat system, implementasi langsung via Smali |
+
+> **Catatan implementasi:** Semua kode keamanan baru diimplementasikan langsung sebagai file `.smali` (bukan Java source) sehingga bisa langsung di-rebuild dengan `apktool b` tanpa perlu Android Studio.
 
 ---
 
@@ -53,56 +68,50 @@ Policy Device Admin yang diminta ke siswa saat pertama buka app:
 
 ---
 
-#### `src/.../ExamGuardService.java`
-**Foreground Service monitor keamanan** yang berjalan sepanjang sesi ujian.
+#### `smali_classes3/.../ExamGuardService.smali` ⭐ Deployed
+**Foreground Service monitor keamanan** — diimplementasikan langsung sebagai Smali.
 
-- Poll setiap **500ms** via `Handler` loop
-- Cek foreground app menggunakan `UsageStatsManager` — jika app lain tampil di depan, broadcast kill
-- Cek `ActivityManager.AppTask` — jika task ujian hilang dari stack, broadcast kill
-- Notifikasi ongoing "Ujian Sedang Berlangsung" (tidak bisa di-dismiss)
-- `START_STICKY` — restart otomatis jika di-kill OS
+- Poll setiap **500ms** via `Handler.postDelayed` loop (`ExamGuardService$1.smali`)
+- `UsageStatsManager.queryUsageStats` — deteksi foreground app tiap 500ms
+- Allowlist: `com.example.SMAN_2_PASURUAN`, `android`, `com.android.systemui`, `com.samsung.android`, `com.miui.*`
+- Jika app asing terdeteksi → `Process.killProcess(myPid())` + `System.exit(0)`
+- Notifikasi ongoing "Ujian Sedang Berlangsung" (channel `exam_guard_channel`, tidak bisa di-dismiss)
+- `onStartCommand` return `START_STICKY` — restart otomatis jika di-kill OS
+
+#### `smali_classes3/.../ExamGuardService$1.smali` ⭐ Deployed
+Runnable inner class untuk poll loop. Menggunakan `invoke-virtual/range` untuk
+`queryUsageStats(IJJ)` agar register konsekutif (v1–v6) — wajib untuk Dalvik.
 
 ---
 
-#### `src/.../ExamSecurityManager.java`
-**Kelas pusat logic keamanan** — dipanggil dari MainActivity.
-
-Fitur:
+#### `src/.../ExamSecurityManager.java` *(referensi Java)*
+Kelas pusat logic keamanan — untuk referensi jika project di-rebuild dari Android Studio.
 
 | Method | Fungsi |
 |--------|--------|
-| `applyWindowSecurity()` | Pasang `FLAG_SECURE`, `FLAG_KEEP_SCREEN_ON` — **wajib sebelum `setContentView`** |
-| `enterImmersiveMode()` | Full immersive sticky (sembunyikan nav bar + status bar), support Android 11+ & legacy |
+| `applyWindowSecurity()` | Pasang `FLAG_SECURE`, `FLAG_KEEP_SCREEN_ON` |
+| `enterImmersiveMode()` | Full immersive sticky, support Android 11+ & legacy |
 | `tryStartLockTask()` | Screen pinning via `startLockTask()` |
-| `killExam(reason)` | **Kill sequence lengkap**: `stopService` → `stopLockTask` → `finishAndRemoveTask` → `finishAffinity` → `System.exit(0)` |
+| `killExam(reason)` | Kill sequence: `stopService` → `stopLockTask` → `finishAndRemoveTask` → `finishAffinity` → `System.exit(0)` |
 | `runIntegrityChecks()` | Root + ADB + Dev Options + package scan + debugger check |
 | `isDeviceRooted()` | Cek su binary, busybox, test-keys build tag, `/system` writable |
-| `isAdbEnabled()` | Baca `Settings.Global.ADB_ENABLED` |
-| `isDeveloperOptionsEnabled()` | Baca `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED` |
-| `hasRootPackagesInstalled()` | Scan 12 paket root terkenal via `PackageManager` |
-| `isBeingDebugged()` | `android.os.Debug.isDebuggerConnected()` |
-| `requestDeviceAdmin()` | Intent aktivasi Device Admin ke user |
+| `hasRootPackagesInstalled()` | Scan 12 paket root (Magisk, SuperSU, dll) via `PackageManager` |
 
 ---
 
-#### `src/.../MainActivity_SecurityReference.java`
-**Referensi implementasi MainActivity** dengan semua security hooks terpasang.
+#### `MainActivity.smali` — Patch yang Diterapkan ⭐ Deployed
 
-Hook lifecycle yang ditambahkan:
+| Method | Perubahan | Aksi |
+|--------|-----------|------|
+| `onResume` | Ditambah inject di awal | `startService(ExamGuardService)` setiap kali resume |
+| `onWindowFocusChanged` | Ditulis ulang total | Focus hilang + tidak ada pending dialog → **kill sequence** |
+| `onMultiWindowModeChanged` | Upgrade dari `finish()` | `finishAndRemoveTask` + `finishAffinity` + `System.exit(0)` |
+| `onPause` | **Ditambahkan baru** | Background → kill (skip jika `pendingOverlayRequest` / `pendingDevRequest`) |
+| `onStop` | **Ditambahkan baru** | Completely hidden → kill |
+| `onUserLeaveHint` | **Ditambahkan baru** | Home/Recents button → kill |
+| URL di line 1964 | Per varian | XI: `xi-adminnya./` — X: `x-adminnya./` |
 
-| Lifecycle / Event | Aksi |
-|-------------------|------|
-| `onCreate` | `applyWindowSecurity()` → integrity check → setup kill receiver |
-| `onResume` | `enterImmersiveMode()` + `tryStartLockTask()` + re-check device admin |
-| `onPause` | **KILL** jika ujian aktif |
-| `onStop` | **KILL** jika ujian aktif |
-| `onDestroy` | Cleanup receiver + `stopLockTask` |
-| `onWindowFocusChanged(false)` | **KILL** — paling sensitif, deteksi overlay/notif/assistant |
-| `onUserLeaveHint` | **KILL** — tombol Home ditekan |
-| `onMultiWindowModeChanged` | **KILL** — split screen diaktifkan |
-| `onPictureInPictureModeChanged` | **KILL** — PIP mode diaktifkan |
-| `dispatchKeyEvent` | Intercept HOME, RECENTS, ASSIST, BACK, SEARCH — kill atau block |
-| `onBackPressed` | **KILL** — tidak ada navigasi back saat ujian |
+> Guard flag `pendingOverlayRequest` dan `pendingDevRequest` (sudah ada di kode lama) digunakan sebagai bypass sah saat app menunggu user memberi izin di Settings — mencegah false-positive kill.
 
 ---
 
@@ -170,16 +179,46 @@ Setiap kali pelanggaran terdeteksi dari layer mana pun:
 
 ---
 
-## Cara Integrasi ke Project Android Studio
+## Cara Rebuild APK
 
-1. Copy `ExamGuardService.java` dan `ExamSecurityManager.java` ke folder `app/src/main/java/com/example/SMAN_2_PASURUAN/`
-2. Buat `res/xml/device_admin_policies.xml` (sudah tersedia di folder `res/xml/`)
-3. Merge `AndroidManifest.xml` dengan file yang sudah diupdate
-4. Integrasikan method dari `MainActivity_SecurityReference.java` ke `MainActivity.java` yang sudah ada
-5. Panggil `security.onExamStarted()` setelah auth PIN berhasil
-6. Panggil `security.onExamFinished()` dari JS Bridge saat server kirim signal selesai
-7. Build dalam mode **release** (`debuggable=false` aktif otomatis)
-8. Test di perangkat fisik (bukan emulator)
+```powershell
+# Rebuild kelas XI
+apktool b SMAN_2_PAS-XI.0.3 -o SMAN_2_PAS-XI.0.4-unsigned.apk
+
+# Rebuild kelas X
+apktool b SMAN_2_PAS-X.0.3 -o SMAN_2_PAS-X.0.3-unsigned.apk
+
+# Sign dengan uber-apk-signer
+java -jar "uber-apk-signer-1.3.0 (1).jar" --apks SMAN_2_PAS-XI.0.4-unsigned.apk
+java -jar "uber-apk-signer-1.3.0 (1).jar" --apks SMAN_2_PAS-X.0.3-unsigned.apk
+```
+
+Output signed: `*-aligned-debugSigned.apk` — langsung bisa diinstall.
+
+### Membuat varian kelas baru (misal Kelas XII)
+
+```powershell
+# Copy folder gabungan sebagai base
+Copy-Item -Recurse SMAN_2_PAS-XI.0.3 SMAN_2_PAS-XII.0.3
+
+# Tambahkan URL XII di MainActivity.smali (bagian selector kelas)
+# Tambahkan case baru: "xii" → "https://smadapas.biz.id/xii-adminnya./"
+
+# Ganti label di AndroidManifest.xml
+# android:label="SMADA-PAS"   (sudah generik, tidak perlu diganti)
+
+apktool b SMAN_2_PAS-XII.0.3 -o SMAN_2_PAS-XII.0.3-unsigned.apk
+java -jar "uber-apk-signer-1.3.0 (1).jar" --apks SMAN_2_PAS-XII.0.3-unsigned.apk
+```
+
+### Dari Android Studio (jika punya source project)
+
+1. Copy `ExamGuardService.java` dan `ExamSecurityManager.java` ke `app/src/main/java/com/example/SMAN_2_PASURUAN/`
+2. Copy `res/xml/device_admin_policies.xml`
+3. Merge `AndroidManifest.xml`
+4. Integrasikan method dari `MainActivity_SecurityReference.java` ke `MainActivity.java`
+5. Implementasikan SharedPreferences kelas selector di method yang load WebView URL
+6. Build release (`debuggable=false` otomatis)
 
 ---
 
@@ -196,4 +235,6 @@ Setiap kali pelanggaran terdeteksi dari layer mana pun:
 *Upgrade dilakukan pada: Maret 2026*  
 *Package: `com.example.SMAN_2_PASURUAN`*  
 *Target SDK: 33 (Android 13)*  
-*Min SDK yang direkomendasikan: 26 (Android 8.0)*
+*Min SDK yang direkomendasikan: 26 (Android 8.0)*  
+*Tools: apktool 2.12.1, uber-apk-signer 1.3.0*  
+*Dua varian APK: `SMAN_2_PAS-XI.0.3` (Kelas XI) dan `SMAN_2_PAS-X.0.3` (Kelas X)*
